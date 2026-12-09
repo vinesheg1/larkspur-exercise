@@ -11,10 +11,11 @@ Steps and gates:  https://anthropicpartnerbasecamp.bts.com/
 from __future__ import annotations
 from typing import Any, Dict, List
 from support import (MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
-                     new_session, next_available_day, record_tool_result,
+                     new_session, record_tool_result,
                      runtime_preamble)
 import json
 from pathlib import Path
+from support.tools import check_policy
 
 MAX_TOOL_CALLS = 8  # Larkspur's own build capped the loop here; then a human takes over.
 
@@ -36,10 +37,6 @@ def departures_in_window(origin, date=None, from_time=None, to_time="23:59"):
             "departures": [{k: r[k] for k in ("flight_no", "dest", "sched_dep_local", "status",
                                               "delay_min", "seats_left_Y", "seats_left_J", "remarks")}
                            for r in sorted(rows, key=lambda r: r["sched_dep_local"])]}
-def fare_rules(section: str) -> str:
-    """Runs fare_rules by asking the MCP server, which already holds the Handbook text."""
-    return mcp_client.call("fare_rules", {"section": section})
-
 def care_entitlements(pnr: str, cause_code: str, delay_minutes: int, status: str,
                       wait_minutes_for_alternative: int | None = None) -> Dict[str, Any]:
     """Care slice of the policy decision: meal, hotel and ground only.
@@ -93,17 +90,6 @@ def cause_in_plain_words(cause_code: str, language: str = "en") -> Dict[str, Any
     return {"cause_code": code, "language": lang, "customer_wording": word}
 
 EXTRA_TOOLS: List[Dict[str, Any]] = [
-            {
-            "name": "next_available_day",
-            "description": (
-                "Return the next available day for a given flight number. This tool is used to find the earliest date on which a specific flight has availability. It helps in rebooking customers on alternative flights when their original flight is disrupted."
-            ),
-            "input_schema": {
-                "type": "object",
-                "properties": {"pnr": {"type": "string"}},
-                "required": ["pnr"],
-            }
-        },
          {
         "name": "departures_in_window",
         "description": (
@@ -124,29 +110,6 @@ EXTRA_TOOLS: List[Dict[str, Any]] = [
                 "to_time": {"type": "string", "description": "Window end, local HH:MM, 24h. Defaults to 23:59; 'afternoon' ends 18:00."},
             },
             "required": ["origin"],
-        },
-    },
-     {
-        "name": "fare_rules",
-        "description": (
-            "Read the published Larkspur Handbook text (fare rules and Customer Commitment) "
-            "behind a decision. Call it when the customer asks WHY something is or is not "
-            "covered, for example 'why don't I get a hotel?', so you can quote the rule "
-            "instead of paraphrasing it. Unlike check_policy, which decides what this "
-            "booking is owed, this only returns the Handbook wording for one section and "
-            "never decides entitlement."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "section": {
-                    "type": "string",
-                    "description": ("Which Handbook section to read: a number like '6', or words "
-                                    "from its title like 'care while you wait', 'when we delay', "
-                                    "'fare families'."),
-                },
-            },
-            "required": ["section"],
         },
     },
     {
@@ -224,7 +187,7 @@ EXTRA_TOOLS: List[Dict[str, Any]] = [
  }
 }
 ]   # ✏️ Build 2, step 2.1: schemas for the tools you add
-LOCAL_TOOLS: Dict[str, Any] = {"next_available_day": next_available_day,"departures_in_window": departures_in_window, "fare_rules": fare_rules,  "care_entitlements": care_entitlements, "reopen_stats": reopen_stats, "cause_in_plain_words": cause_in_plain_words }       # ✏️ Build 2, step 2.1: the functions behind them
+LOCAL_TOOLS: Dict[str, Any] = {"departures_in_window": departures_in_window, "care_entitlements": care_entitlements, "reopen_stats": reopen_stats, "cause_in_plain_words": cause_in_plain_words }       # ✏️ Build 2, step 2.1: the functions behind them
 
 
 def text_of(response) -> str:
@@ -289,7 +252,7 @@ def run_agent(pnr: str, last_name: str, message: str) -> str:            # ✏�
 def tool_list() -> List[Dict[str, Any]]:                   # ✏️ Build 2, step 2.2
     """Given. Exactly what Claude is offered on every turn; run.py --show-tools
     prints this list."""
-    return build_tools() + EXTRA_TOOLS
+    return build_tools() + mcp_client.tools() + EXTRA_TOOLS
 
 
 # ──────────────────────────────────────────────────────────────────────────────
