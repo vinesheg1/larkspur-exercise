@@ -119,17 +119,23 @@ def build_tools() -> List[Dict[str, Any]]:                 # ✏️ Build 1, ste
                 "type": "object",
                 "properties": {
                     "flight_no": {"type": "string"},
-                    "date": {"type": "string", "description": "MM/DD/YYYY"},
+                    "date": {"type": "string", "description": "YYYY-MM-DD"},
                 },
                 "required": ["flight_no", "date"],
             },
         },
         {
             "name": "search_alternatives",
-            "description": "search",
+              "description": (
+                "Find ranked rebooking options for a disrupted booking: other Larkspur flights with "
+                "date, times, delay status, seats left, cabin and fare difference, each with an "
+                "option_id. Use after lookup_booking and check_policy, once you know the customer "
+                "is eligible to be rebooked. Read-only: it does not hold or change anything. Pass an "
+                "option_id from these results to hold_seat."
+            ),
             "input_schema": {
                 "type": "object",
-                "properties": {"pnr": {"type": "string"}},
+                 "properties": {"pnr": {"type": "string", "description": "The booking confirmation code (PNR) from the customer, as used in lookup_booking."}},
                 "required": ["pnr"],
             },
         },
