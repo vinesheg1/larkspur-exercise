@@ -13,12 +13,218 @@ from typing import Any, Dict, List
 from support import (MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
                      new_session, next_available_day, record_tool_result,
                      runtime_preamble)
+import json
+from pathlib import Path
 
 MAX_TOOL_CALLS = 8  # Larkspur's own build capped the loop here; then a human takes over.
 
 TONE_ADDENDUM = ""                       # ✏️ Build 4, step 4.1, intelligence goal
-EXTRA_TOOLS: List[Dict[str, Any]] = []   # ✏️ Build 2, step 2.1: schemas for the tools you add
-LOCAL_TOOLS: Dict[str, Any] = {}         # ✏️ Build 2, step 2.1: the functions behind them
+def departures_in_window(origin, date=None, from_time=None, to_time="23:59"):
+    """Flights leaving one airport on one date between two local times, read from
+    flights.csv. date / from_time default to the fixture clock ("now") in bookings.json."""
+    from support.mock_backend import load_bookings, load_flights
+    now = load_bookings()["fixture_clock"]            # e.g. 2025-05-08T14:10:00-06:00
+    date = date or now[:10]
+    from_time = from_time or now[11:16]
+    rows = [r for r in load_flights()
+            if r["origin"] == origin.upper() and r["date"] == date
+            and from_time <= r["sched_dep_local"] <= to_time]
+    if not rows:
+        return {"origin": origin, "date": date, "window": [from_time, to_time], "departures": [],
+                "note": "No flights in flights.csv for that airport, date and window."}
+    return {"origin": origin, "date": date, "window": [from_time, to_time],
+            "departures": [{k: r[k] for k in ("flight_no", "dest", "sched_dep_local", "status",
+                                              "delay_min", "seats_left_Y", "seats_left_J", "remarks")}
+                           for r in sorted(rows, key=lambda r: r["sched_dep_local"])]}
+def fare_rules(section: str) -> str:
+    """Runs fare_rules by asking the MCP server, which already holds the Handbook text."""
+    return mcp_client.call("fare_rules", {"section": section})
+
+def care_entitlements(pnr: str, cause_code: str, delay_minutes: int, status: str,
+                      wait_minutes_for_alternative: int | None = None) -> Dict[str, Any]:
+    """Care slice of the policy decision: meal, hotel and ground only.
+
+    Reuses check_policy so the amounts, tier bonuses, overnight rule and approval
+    limits come from one place. Overnight is worked out from the booking, never
+    taken from the model."""
+    policy = check_policy(pnr, cause_code, delay_minutes, status,
+                          wait_minutes_for_alternative=wait_minutes_for_alternative)
+    if "error" in policy:
+        return policy
+    return {
+        "policy_row_id": policy["policy_row_id"],
+        "band": policy.get("band"),
+        "care": policy["care"],
+        "escalate": policy.get("escalate", []),
+    }
+def reopen_stats(problem_kind: str) -> Dict[str, Any]:
+    """How many of the eight human-handled conversations of this kind were
+    reopened within 72h. The sample is not keyed by booking."""
+    path = Path(__file__).parent / "data" / "americas" / "transcripts_sample.jsonl"
+    by_kind: Dict[str, Dict[str, int]] = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                k = by_kind.setdefault(row["intent_label"], {"conversations": 0, "reopened_within_72h": 0})
+                k["conversations"] += 1
+                k["reopened_within_72h"] += 1 if row.get("reopened_within_72h") else 0
+    for k in by_kind.values():
+        rate = k["reopened_within_72h"] / k["conversations"]
+        k["reopen_rate"] = round(rate, 2)
+        k["chance_of_coming_back"] = "high" if rate >= 0.5 else "low"
+    if problem_kind not in by_kind:
+        return {"error": "No conversations of kind %r in the sample." % problem_kind}
+    return {"problem_kind": problem_kind, "sample_size": sum(k["conversations"] for k in by_kind.values()),
+            **by_kind[problem_kind]}
+
+def cause_in_plain_words(cause_code: str, language: str = "en") -> Dict[str, Any]:
+    from support import mock_backend as _mb
+    labels = _mb.load_policy()["cause_labels_customer"]
+    code = (cause_code or "").strip().upper()
+    if code not in labels:
+        return {"error": "Unknown cause_code %r." % cause_code, "valid": sorted(labels)}
+    lang = language if language in labels[code] else "en"
+    word = labels[code][lang]
+    try:  # the Spanish labels are stored double-encoded; repair them
+        word = word.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return {"cause_code": code, "language": lang, "customer_wording": word}
+
+EXTRA_TOOLS: List[Dict[str, Any]] = [
+            {
+            "name": "next_available_day",
+            "description": (
+                "Return the next available day for a given flight number. This tool is used to find the earliest date on which a specific flight has availability. It helps in rebooking customers on alternative flights when their original flight is disrupted."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {"pnr": {"type": "string"}},
+                "required": ["pnr"],
+            }
+        },
+         {
+        "name": "departures_in_window",
+        "description": (
+            "List every Larkspur flight leaving one airport within a time window on one local "
+            "date, with status (ON_TIME, DELAYED, CANCELLED, DIVERTED), delay and seats left. "
+            "Use it when the customer asks what else is leaving an airport 'this afternoon', "
+            "'tonight', 'before 6' and so on, with no specific flight in mind. Different from "
+            "get_flight_status (needs a flight number), seats_left (one named flight) and "
+            "next_available_day (first day with a seat on a route). Tell the customer a "
+            "CANCELLED flight is not an option. Only reports what is in the data."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string", "description": "3-letter airport code, e.g. DEN."},
+                "date": {"type": "string", "description": "YYYY-MM-DD. Do NOT use the 'Current time' in the system prompt: Larkspur's data runs on its own operating day. Omit unless the customer names a date."},
+                "from_time": {"type": "string", "description": "Window start, local HH:MM, 24h. Omit to start from Larkspur's current time; for 'afternoon' still omit it unless the customer gives a time."},
+                "to_time": {"type": "string", "description": "Window end, local HH:MM, 24h. Defaults to 23:59; 'afternoon' ends 18:00."},
+            },
+            "required": ["origin"],
+        },
+    },
+     {
+        "name": "fare_rules",
+        "description": (
+            "Read the published Larkspur Handbook text (fare rules and Customer Commitment) "
+            "behind a decision. Call it when the customer asks WHY something is or is not "
+            "covered, for example 'why don't I get a hotel?', so you can quote the rule "
+            "instead of paraphrasing it. Unlike check_policy, which decides what this "
+            "booking is owed, this only returns the Handbook wording for one section and "
+            "never decides entitlement."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "section": {
+                    "type": "string",
+                    "description": ("Which Handbook section to read: a number like '6', or words "
+                                    "from its title like 'care while you wait', 'when we delay', "
+                                    "'fare families'."),
+                },
+            },
+            "required": ["section"],
+        },
+    },
+    {
+        "name": "care_entitlements",
+        "description": (
+            "Look up the care Larkspur owes a customer while they wait out a disruption: "
+            "meal, ground transport and hotel eligibility, with the dollar limit for each. "
+            "Care only. It does not decide rebooking waivers, refunds or goodwill; "
+            "check_policy covers those. Call it after get_flight_status, using the delay "
+            "and cause it reported, and before issue_voucher so the amount you issue "
+            "stays within the limit returned here. Read-only; it issues nothing."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "pnr": {"type": "string", "description": "Confirmation code of the booking"},
+                "cause_code": {
+                    "type": "string",
+                    "enum": ["WX", "ATC", "MX", "CREW", "SEC"],
+                    "description": "Cause reported by get_flight_status",
+                },
+                "delay_minutes": {
+                    "type": "integer",
+                    "description": "Delay in minutes reported by get_flight_status; use the wait for the new flight if the customer is rebooked",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["ON_TIME", "DELAYED", "CANCELLED", "DIVERTED"],
+                    "description": "Status reported by get_flight_status; pass delay_minutes 0 for CANCELLED or DIVERTED",
+                },
+                "wait_minutes_for_alternative": {
+                    "type": "integer",
+                    "description": "Minutes until the departure of the alternative the customer chose. Omit if none chosen yet; meal is then reported as conditional",
+                },
+            },
+            "required": ["pnr", "cause_code", "delay_minutes", "status"],
+        },
+    },
+      {
+        "name": "reopen_stats",
+        "description": (
+            "Checks eight conversations handled by people (transcripts_sample.jsonl) for how "
+            "often one kind of problem came back within 72 hours, and rates the chance as high "
+            "or low, with the number of conversations behind it. Use for questions like 'Is this "
+            "problem going to come back?'. It measures customers contacting us again, not "
+            "whether a flight will be delayed or cancelled again, so never promise anything "
+            "about future flights from it. Not tied to one booking."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "problem_kind": {
+                    "type": "string",
+                    "enum": [
+                        "rebook_after_cancellation", "compensation_hotel_request", "status_anxiety",
+                        "missed_connection", "refund_vs_credit", "compensation_goodwill",
+                        "voluntary_change_due_to_delay", "baggage_after_rebooking",
+                    ],
+                    "description": "The kind of problem the customer has, chosen from what they described.",
+                },
+            },
+            "required": ["problem_kind"],
+        },
+    },
+    {
+ "name": "cause_in_plain_words",
+ "description": "Answer 'why was my flight cancelled?' in words a customer can repeat, using Larkspur's own customer wording for each cause (e.g. WX becomes 'weather'). Needs the cause_code from get_flight_status. Use it instead of paraphrasing the code or inventing a reason.",
+ "input_schema": {
+  "type": "object",
+  "properties": {
+   "cause_code": {"type": "string", "enum": ["WX","ATC","MX","CREW","SEC"], "description": "From get_flight_status."},
+   "language": {"type": "string", "enum": ["en","es"], "description": "Customer's language. Default en."}
+  },
+  "required": ["cause_code"]
+ }
+}
+]   # ✏️ Build 2, step 2.1: schemas for the tools you add
+LOCAL_TOOLS: Dict[str, Any] = {"next_available_day": next_available_day,"departures_in_window": departures_in_window, "fare_rules": fare_rules,  "care_entitlements": care_entitlements, "reopen_stats": reopen_stats, "cause_in_plain_words": cause_in_plain_words }       # ✏️ Build 2, step 2.1: the functions behind them
 
 
 def text_of(response) -> str:
