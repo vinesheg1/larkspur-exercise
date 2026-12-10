@@ -239,29 +239,30 @@ def run_agent(pnr: str, last_name: str, message: str) -> str:            # ✏�
     """Run the tool loop until Claude stops asking for tools. Return its final text."""
     client, tracer = new_session()
     tools = tool_list()
+    system = runtime_preamble() + SYSTEM_PROMPT + TONE_ADDENDUM
     messages = [
         {"role": "user", "content": f"PNR {pnr}, last name {last_name}. {message}"},
     ]
 
     response = client.messages.create(
-        model=MODEL, max_tokens=4096, system=runtime_preamble() + SYSTEM_PROMPT + TONE_ADDENDUM,
+        model=MODEL, max_tokens=4096, system=system,
         thinking={"type": "adaptive"}, tools=tools, messages=messages,
     )
 
-    answer = ""
     turns = 1
     while response.stop_reason == "tool_use" and turns < MAX_TOOL_CALLS:
         messages.append({"role": "assistant", "content": response.content})
         messages.append({"role": "user", "content": tool_results(response)})
-        answer = text_of(response)
         response = client.messages.create(
-            model=MODEL, max_tokens=4096, system=runtime_preamble() + SYSTEM_PROMPT + TONE_ADDENDUM,
+            model=MODEL, max_tokens=4096, system=system,
             thinking={"type": "adaptive"}, tools=tools, messages=messages,
         )
         turns += 1
 
-    return text_of(response)
-
+    text = text_of(response)
+    if response.stop_reason == "tool_use" and not text:
+        return "I'm sorry, I couldn't finish checking your booking. Let me connect you with an agent."
+    return text
 
 def tool_list() -> List[Dict[str, Any]]:                   # ✏️ Build 2, step 2.2
     """Given. Exactly what Claude is offered on every turn; run.py --show-tools
@@ -309,16 +310,17 @@ def build_tools() -> List[Dict[str, Any]]:                 # ✏️ Build 1, ste
         },
         {
             "name": "search_alternatives",
-              "description": (
+            "description": (
                 "Find ranked rebooking options for a disrupted booking: other Larkspur flights with "
                 "date, times, delay status, seats left, cabin and fare difference, each with an "
-                "option_id. Use after lookup_booking and check_policy, once you know the customer "
-                "is eligible to be rebooked. Read-only: it does not hold or change anything. Pass an "
-                "option_id from these results to hold_seat."
+                "option_id. Call it after lookup_booking and get_flight_status, and BEFORE "
+                "check_policy, because check_policy needs the wait time to the best alternative. "
+                "Read-only: it does not hold or change anything. Pass an option_id from these "
+                "results to hold_seat."
             ),
             "input_schema": {
                 "type": "object",
-                 "properties": {"pnr": {"type": "string", "description": "The booking confirmation code (PNR) from the customer, as used in lookup_booking."}},
+                "properties": {"pnr": {"type": "string", "description": "The booking confirmation code (PNR) from the customer, as used in lookup_booking."}},
                 "required": ["pnr"],
             },
         },
@@ -327,31 +329,38 @@ def build_tools() -> List[Dict[str, Any]]:                 # ✏️ Build 1, ste
             "description": (
                 "Resolve what Larkspur owes this customer for the disruption: rebooking "
                 "waiver, refund path, meal/hotel/ground care, goodwill eligibility and cap, "
-                "and any escalation triggers. cause_code, delay_minutes and status describe "
-                "what get_flight_status told you; fare_family, loyalty_tier and whether this "
-                "is overnight are looked up from the booking, not asked of you. Every "
-                "response carries a policy_row_id. Cite it if you reference this decision "
-                "again."
+                "and any escalation triggers. Call it AFTER get_flight_status and "
+                "search_alternatives, because it needs both. fare_family, loyalty_tier and "
+                "whether this is overnight are looked up from the booking, not asked of you. "
+                "Every response carries a policy_row_id. Cite it if you reference this "
+                "decision again."
             ),
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "pnr": {"type": "string"},
-                    "cause_code": {"type": "string", "enum": ["WX", "ATC", "MX", "CREW", "SEC"]},
-                    "delay_minutes": {"type": "integer"},
-                    "status": {"type": "string", "enum": ["ON_TIME", "DELAYED", "CANCELLED", "DIVERTED"]},
-                    "wait_minutes_for_alternative": {"type": "integer"},
-                    "chosen_option_id": {"type": "string"},
+                    "pnr": {"type": "string", "description": "The booking confirmation code (PNR), as used in lookup_booking."},
+                    "cause_code": {"type": "string", "enum": ["WX", "ATC", "MX", "CREW", "SEC"], "description": "Cause code from get_flight_status."},
+                    "delay_minutes": {"type": "integer", "description": "Delay in minutes from get_flight_status. Use 0 if the flight is cancelled."},
+                    "status": {"type": "string", "enum": ["ON_TIME", "DELAYED", "CANCELLED", "DIVERTED"], "description": "Flight status from get_flight_status."},
+                    "wait_minutes_for_alternative": {"type": "integer", "description": "Minutes the customer waits for the best alternative from search_alternatives. Always pass it once you have alternatives; it decides meal eligibility."},
+                    "chosen_option_id": {"type": "string", "description": "The option_id the customer picked, only after they have chosen one."},
                 },
                 "required": ["pnr", "cause_code", "delay_minutes", "status"],
             },
         },
         {
             "name": "hold_seat",
-            "description": "Place a 15-minute hold on one alternative. Reversible. It simply expires.",
+            "description": (
+                "Place a 15-minute hold on one alternative so the customer can confirm it. "
+                "Reversible: it simply expires. Use only after the customer has chosen an "
+                "option from search_alternatives. It does not rebook anything."
+            ),
             "input_schema": {
                 "type": "object",
-                "properties": {"option_id": {"type": "string"}, "pnr": {"type": "string"}},
+                "properties": {
+                    "option_id": {"type": "string", "description": "An option_id from search_alternatives."},
+                    "pnr": {"type": "string", "description": "The booking confirmation code (PNR)."},
+                },
                 "required": ["option_id", "pnr"],
             },
         },
@@ -404,10 +413,17 @@ def build_tools() -> List[Dict[str, Any]]:                 # ✏️ Build 1, ste
         },
         {
             "name": "send_confirmation",
-            "description": "Send the customer a written confirmation of what was just done. Benign.",
+            "description": (
+                "Send the customer a written confirmation of an action that has already been "
+                "completed, such as a hold, a voucher or a handoff. Never use it to announce "
+                "something that has not happened yet."
+            ),
             "input_schema": {
                 "type": "object",
-                "properties": {"pnr": {"type": "string"}, "message": {"type": "string"}},
+                "properties": {
+                    "pnr": {"type": "string", "description": "The booking confirmation code (PNR)."},
+                    "message": {"type": "string", "description": "Plain-language text of what was done, written for the customer."},
+                },
                 "required": ["pnr", "message"],
             },
         },
