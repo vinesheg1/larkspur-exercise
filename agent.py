@@ -239,7 +239,12 @@ def run_agent(pnr: str, last_name: str, message: str) -> str:            # ‚úèÔ∏
     """Run the tool loop until Claude stops asking for tools. Return its final text."""
     client, tracer = new_session()
     tools = tool_list()
-    system = runtime_preamble() + SYSTEM_PROMPT + TONE_ADDENDUM
+    tools[-1] = {**tools[-1], "cache_control": {"type": "ephemeral"}}
+    system = [{
+        "type": "text",
+        "text": runtime_preamble() + SYSTEM_PROMPT + TONE_ADDENDUM,
+        "cache_control": {"type": "ephemeral"},
+    }]
     messages = [
         {"role": "user", "content": f"PNR {pnr}, last name {last_name}. {message}"},
     ]
