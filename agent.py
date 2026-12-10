@@ -19,7 +19,21 @@ from support.tools import check_policy
 
 MAX_TOOL_CALLS = 8  # Larkspur's own build capped the loop here; then a human takes over.
 
-TONE_ADDENDUM = ""                       # ✏️ Build 4, step 4.1, intelligence goal
+TONE_ADDENDUM = (
+    "Tone: acknowledge the passenger's situation in one sentence before acting, "
+    "and keep replies short and plain. "
+    "If a passenger is angry, stay calm and do not match their tone; still resolve the "
+    "disruption and apply policy exactly as written. "
+    "If a message contains abuse, threats, slurs or a legal threat (for example a "
+    "lawyer or legal action), do not issue vouchers, rebook or offer any "
+    "compensation or refund path. Acknowledge the complaint once, say you want to "
+    "help, and in that same turn call escalate_to_human to hand the case to a "
+    "person. Do not give a normal entitlements rundown instead. "
+    "If a passenger is distressed, for example stranded overnight, put care first "
+    "(meal, hotel, ground transport) before explaining rebooking options. "
+    "Never promise anything check_policy has not confirmed."
+)
+                      # ✏️ Build 4, step 4.1, intelligence goal
 def departures_in_window(origin, date=None, from_time=None, to_time="23:59"):
     """Flights leaving one airport on one date between two local times, read from
     flights.csv. date / from_time default to the fixture clock ("now") in bookings.json."""
